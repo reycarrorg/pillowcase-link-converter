@@ -11,7 +11,8 @@ const HISTORY_BUDGET = 50 * 1024 * 1024;
 const initialPreferences = { theme: "system", autoCopy: false, persistentHistory: false, historyToken: null };
 let preferences = { ...initialPreferences };
 let historyGrant = null;
-let localOptOut = false;
+let historyPausedInTab = false;
+let pendingHistoryOptOut = false;
 const activeTransactions = new Set();
 
 function readPreferences() {
@@ -24,7 +25,7 @@ function readPreferences() {
     const autoCopy = localStorage.getItem(COPY_KEY);
     // Existing v1 settings predate tokens. Every new opt-in has its own identity.
     const token = stored.historyToken === undefined ? "legacy" : stored.historyToken;
-    const enabled = !localOptOut && stored.persistentHistory === true && typeof token === "string" && !!token;
+    const enabled = !historyPausedInTab && stored.persistentHistory === true && typeof token === "string" && !!token;
     return {
       theme: ["system", "light", "dark"].includes(theme) ? theme : "system",
       autoCopy: autoCopy === null ? stored.autoCopy === true : autoCopy === "true",
@@ -79,11 +80,16 @@ function savePreference(key, value) {
     if (key === "theme") localStorage.setItem(THEME_KEY, value);
     if (key === "autoCopy") localStorage.setItem(COPY_KEY, String(value));
     if (key === "persistentHistory") next.historyToken = value ? crypto.randomUUID() : null;
-    if (key === "persistentHistory" || localOptOut) localStorage.setItem(SETTINGS_KEY, JSON.stringify(next));
-    localOptOut = false;
+    if (key === "persistentHistory" || pendingHistoryOptOut) {
+      localStorage.setItem(SETTINGS_KEY, JSON.stringify(next));
+      pendingHistoryOptOut = false;
+    }
+    if (key === "persistentHistory") historyPausedInTab = false;
   } catch {
-    // A failed opt-out must stay in effect here even if the old value is still readable.
-    if (key === "persistentHistory") localOptOut = true;
+    // A storage event must not resume this tab's paused history. Retry a shared
+    // opt-out only when the user explicitly turned history off.
+    historyPausedInTab = true;
+    if (key === "persistentHistory" && !value) pendingHistoryOptOut = true;
     next = { ...preferences, [key]: value, persistentHistory: false, historyToken: null };
     announce("Preferences could not be saved. History saving is off in this tab. Other tabs or a reload may still use the previous setting.", true);
   }
@@ -343,7 +349,7 @@ function renderHistory() {
 }
 
 function mayReplaceDocument() {
-  return !state.document.text.trim() || confirm("Replace the current document? Export any unsaved text first. History records will remain intact.");
+  return !state.document.text || confirm("Replace the current document? Export any unsaved text first. History records will remain intact.");
 }
 
 function restoreHistory(run) {

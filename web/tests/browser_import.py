@@ -169,6 +169,51 @@ class BrowserChecks(unittest.TestCase):
         self.page.reload()
         self.assertFalse(self.page.is_checked("#persistent-history"))
 
+    def test_unrelated_preference_failure_pauses_history_until_explicit_opt_in(self):
+        self.page.evaluate("document.querySelector('#persistent-history').click()")
+        other = self.page.context.new_page()
+        other.goto(self.page.url)
+        self.assertTrue(other.is_checked("#persistent-history"))
+        self.page.evaluate("""() => {
+            const set = Storage.prototype.setItem;
+            Storage.prototype.setItem = function (key, value) {
+                if (key === 'pillowcase.preferences.v1.theme') throw new Error('blocked theme');
+                return set.call(this, key, value);
+            };
+            const theme = document.querySelector('#theme');
+            try {
+                theme.value = 'dark';
+                theme.dispatchEvent(new Event('change'));
+            } finally {
+                Storage.prototype.setItem = set;
+            }
+        }""")
+        self.assertIn("off in this tab", self.page.inner_text("#feedback"))
+        self.assertFalse(self.page.is_checked("#persistent-history"))
+
+        other.evaluate("document.querySelector('#auto-copy').click()")
+        self.page.wait_for_function("() => document.querySelector('#auto-copy').checked", timeout=5000)
+        self.assertTrue(self.page.is_checked("#auto-copy"))
+        self.assertFalse(self.page.is_checked("#persistent-history"))
+        self.page.evaluate("document.querySelector('#auto-copy').click()")
+        self.assertFalse(self.page.is_checked("#persistent-history"))
+        self.assertTrue(other.evaluate(
+            "JSON.parse(localStorage.getItem('pillowcase.preferences.v1')).persistentHistory"
+        ))
+
+        self.page.fill("#document", LINK)
+        self.page.click("#convert")
+        self.wait_for_runs(1)
+        self.assertIn("session only", self.page.text_content("#history-list"))
+        self.assertEqual(self.page.evaluate("savedTexts()"), [])
+        self.page.evaluate("document.querySelector('#persistent-history').click()")
+        self.assertTrue(self.page.is_checked("#persistent-history"))
+        resumed = "Resumed " + LINK
+        self.page.fill("#document", resumed)
+        self.page.click("#convert")
+        self.wait_for_runs(2)
+        self.assertEqual(self.page.evaluate("savedTexts()"), [resumed])
+
     def test_aborted_reads_and_writes_leave_session_history_usable(self):
         self.page.evaluate("""() => {
             const transaction = IDBDatabase.prototype.transaction;
@@ -233,6 +278,16 @@ class BrowserChecks(unittest.TestCase):
         self.page.once("dialog", lambda dialog: dialog.accept())
         self.page.evaluate(replace)
         self.assertEqual(self.page.input_value("#document"), "replace")
+
+    def test_replacing_a_whitespace_only_draft_needs_confirmation(self):
+        text = " \n\t "
+        self.page.fill("#document", text)
+        self.page.once("dialog", lambda dialog: dialog.dismiss())
+        self.page.click("#new-document")
+        self.assertEqual(self.page.input_value("#document"), text)
+        self.page.once("dialog", lambda dialog: dialog.accept())
+        self.page.click("#new-document")
+        self.assertEqual(self.page.input_value("#document"), "")
 
     def test_denied_clipboard_and_actual_downloads(self):
         source = "Café 🎵\r\nhttps://pillows.su/f/" + "0123456789abcdef" * 2 + "\r\n"
