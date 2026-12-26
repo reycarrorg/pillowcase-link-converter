@@ -23,7 +23,9 @@ Codex In-app Browser on the local preview:
 
 ## Limitations / follow-up acceptance
 
-The In-app Browser showed an export-request status without surfacing a completed download event. Actual final save completion and bytes from an exported browser file are **not verified**. Encoding/byte behavior is unit-tested, and local file import was browser-tested. Use the target browser to confirm Export document / Export .txt save as expected. Clipboard-denied behavior exists in code but was not forced in the live browser.
+The original in-app check stopped at the export request. A follow-up in headless Chromium verified completed downloads against the expected bytes for UTF-8 with and without a BOM and both byte orders of BOM-marked UTF-16 and UTF-32. The fixture includes CRLF, accented text and a non-BMP character. Simulated clipboard denial still allowed selecting the output. Deferred file reads tested overlapping imports, stale errors, editing during import and Ctrl+Enter. A mock tool registration exercised rejection during import and both accepting and declining replacement of unsaved text.
+
+To repeat after building, run `python3 tests/browser_import.py -v` from `web/` with Python 3.9+, Playwright for Python and Chromium installed. Optionally set `CHROMIUM_PATH` to a local executable. Requests are intercepted locally. These checks use synthetic files and the built bundle.
 
 Firefox, Safari, Edge and mobile physical devices have not been individually exercised. No Windows executable/build/runtime check was rerun because Windows source was preserved. No formal screen-reader or WCAG conformance audit was performed. File-host availability and linked-content safety are outside the converter.
 

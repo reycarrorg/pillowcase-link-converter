@@ -20,7 +20,7 @@ try {
 const state = {
   document: { text: "", encoding: "utf-8", bom: false, newline: "LF", name: "Untitled document" },
   result: null, view: "links", stale: false, lastChange: null, history: [],
-  database: null, operation: 0, loading: false,
+  database: null, pendingImport: null,
 };
 const systemAppearance = matchMedia("(prefers-color-scheme: dark)");
 function applyTheme() {
@@ -113,8 +113,13 @@ tabs.forEach((tab, index) => {
   });
 });
 
+function setPendingImport(ticket) {
+  state.pendingImport = ticket;
+  byId("convert").disabled = ticket !== null;
+}
+
 function startDocument(doc, name = "Untitled document") {
-  state.operation++;
+  setPendingImport(null);
   state.document = { ...doc, name };
   if (state.document.newline === "None") state.document.newline = "LF";
   state.result = null; state.stale = false; state.lastChange = null;
@@ -128,7 +133,10 @@ function startDocument(doc, name = "Untitled document") {
 }
 
 editor.addEventListener("input", () => {
-  state.operation++;
+  if (state.pendingImport) {
+    setPendingImport(null);
+    announce("Import cancelled because you edited the document.", true);
+  }
   state.document.text = applyEditorNewlines(editor.value, state.document.newline);
   state.stale = !!state.result;
   renderResult();
@@ -261,7 +269,10 @@ function restoreHistory(run) {
 }
 
 async function convert({ fromAgent = false } = {}) {
-  if (state.loading) throw new Error("Wait for file import to finish.");
+  if (state.pendingImport) {
+    announce("Wait for file import to finish.", true);
+    return;
+  }
   const source = { ...state.document };
   let result;
   try { result = transform(source.text); }
@@ -317,15 +328,21 @@ byId("file-picker").addEventListener("change", async () => {
   picker.value = "";
   if (!file || !mayReplaceDocument()) return;
   if (file.size > MAX_BYTES) { announce("Choose a text file smaller than 10 MB. The current document was not changed.", true); return; }
-  const operation = ++state.operation;
-  state.loading = true; byId("convert").disabled = true;
+  // A previous read can still finish after another file was chosen or the editor changed.
+  const ticket = Symbol();
+  setPendingImport(ticket);
+  announce(`Opening ${file.name} locally…`);
   try {
-    const doc = decodeDocument(await file.arrayBuffer());
-    if (operation !== state.operation) { announce("Import cancelled because the document changed while the file was loading.", true); return; }
+    const bytes = await file.arrayBuffer();
+    if (ticket !== state.pendingImport) return;
+    const doc = decodeDocument(bytes);
     startDocument(doc, file.name);
     announce(`${file.name} opened locally. Its original file will not be overwritten.`);
-  } catch (error) { announce(error.message || "This file could not be opened. The current document was not changed.", true); }
-  finally { state.loading = false; byId("convert").disabled = false; }
+  } catch (error) {
+    if (ticket === state.pendingImport) announce(error.message || "This file could not be opened. The current document was not changed.", true);
+  } finally {
+    if (ticket === state.pendingImport) setPendingImport(null);
+  }
 });
 
 byId("load-example").addEventListener("click", () => {
@@ -376,6 +393,8 @@ if (modelContext?.registerTool) {
       annotations: { readOnlyHint: false, untrustedContentHint: true },
       async execute(input) {
         if (!input || typeof input.text !== "string" || Object.keys(input).some(key => key !== "text") || input.text.length > MAX_BYTES) throw new Error("Provide only a text string within the document limit.");
+        if (state.pendingImport) throw new Error("Wait for file import to finish.");
+        if (!mayReplaceDocument()) throw new Error("Replacement cancelled. The current document was not changed.");
         startDocument({ text: input.text, encoding: "utf-8", bom: false, newline: detectNewline(input.text) });
         return await convert({ fromAgent: true });
       },
