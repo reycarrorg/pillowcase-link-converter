@@ -5,17 +5,33 @@ const byId = id => document.getElementById(id);
 const editor = byId("document"), output = byId("output");
 const tabs = [...document.querySelectorAll("[role=tab]")];
 const SETTINGS_KEY = "pillowcase.preferences.v1";
+const THEME_KEY = SETTINGS_KEY + ".theme";
+const COPY_KEY = SETTINGS_KEY + ".autoCopy";
 const HISTORY_BUDGET = 50 * 1024 * 1024;
-const initialPreferences = { theme: "system", autoCopy: false, persistentHistory: false };
+const initialPreferences = { theme: "system", autoCopy: false, persistentHistory: false, historyToken: null };
 let preferences = { ...initialPreferences };
-try {
-  const stored = JSON.parse(localStorage.getItem(SETTINGS_KEY) || "null");
-  if (stored && typeof stored === "object") {
-    if (["system", "light", "dark"].includes(stored.theme)) preferences.theme = stored.theme;
-    preferences.autoCopy = stored.autoCopy === true;
-    preferences.persistentHistory = stored.persistentHistory === true;
-  }
-} catch { /* Storage is optional; the converter remains usable. */ }
+let historyGrant = null;
+let localOptOut = false;
+const activeTransactions = new Set();
+
+function readPreferences() {
+  try {
+    const raw = localStorage.getItem(SETTINGS_KEY);
+    let stored;
+    try { stored = JSON.parse(raw) ?? {}; }
+    catch { stored = {}; } // Explicit opt-in can repair malformed JSON.
+    const theme = localStorage.getItem(THEME_KEY) ?? stored.theme;
+    const autoCopy = localStorage.getItem(COPY_KEY);
+    // Existing v1 settings predate tokens. Every new opt-in has its own identity.
+    const token = stored.historyToken === undefined ? "legacy" : stored.historyToken;
+    const enabled = !localOptOut && stored.persistentHistory === true && typeof token === "string" && !!token;
+    return {
+      theme: ["system", "light", "dark"].includes(theme) ? theme : "system",
+      autoCopy: autoCopy === null ? stored.autoCopy === true : autoCopy === "true",
+      persistentHistory: enabled, historyToken: enabled ? token : null,
+    };
+  } catch { return null; }
+}
 
 const state = {
   document: { text: "", encoding: "utf-8", bom: false, newline: "LF", name: "Untitled document" },
@@ -28,10 +44,6 @@ function applyTheme() {
     ? systemAppearance.matches ? "dark" : "light" : preferences.theme;
 }
 systemAppearance.addEventListener("change", applyTheme);
-applyTheme();
-byId("theme").value = preferences.theme;
-byId("auto-copy").checked = preferences.autoCopy;
-byId("persistent-history").checked = preferences.persistentHistory;
 
 function announce(message, warning = false) {
   const feedback = byId("feedback");
@@ -40,9 +52,58 @@ function announce(message, warning = false) {
   feedback.textContent = message;
 }
 
-function savePreferences() {
-  try { localStorage.setItem(SETTINGS_KEY, JSON.stringify(preferences)); }
-  catch { announce("Preferences could not be saved in this browser. Conversion still works.", true); }
+function applyPreferences(next) {
+  const changed = next.historyToken !== preferences.historyToken;
+  preferences = next;
+  applyTheme();
+  byId("theme").value = next.theme;
+  byId("auto-copy").checked = next.autoCopy;
+  byId("persistent-history").checked = next.persistentHistory;
+  if (!changed) return;
+  for (const tx of activeTransactions) {
+    try { tx.abort(); } catch { /* Already committed or aborted. */ }
+  }
+  historyGrant = next.persistentHistory ? { token: next.historyToken } : null;
+  renderHistory();
+  if (historyGrant) void loadSavedHistory(historyGrant);
+}
+
+function savePreference(key, value) {
+  let next;
+  try {
+    const stored = readPreferences();
+    if (!stored) throw new Error("Preferences unavailable");
+    next = { ...stored, [key]: value };
+    // Independent keys prevent a concurrent appearance or copy change from
+    // overwriting an opt-out. Keep reading old settings as fallbacks.
+    if (key === "theme") localStorage.setItem(THEME_KEY, value);
+    if (key === "autoCopy") localStorage.setItem(COPY_KEY, String(value));
+    if (key === "persistentHistory") next.historyToken = value ? crypto.randomUUID() : null;
+    if (key === "persistentHistory" || localOptOut) localStorage.setItem(SETTINGS_KEY, JSON.stringify(next));
+    localOptOut = false;
+  } catch {
+    // A failed opt-out must stay in effect here even if the old value is still readable.
+    if (key === "persistentHistory") localOptOut = true;
+    next = { ...preferences, [key]: value, persistentHistory: false, historyToken: null };
+    announce("Preferences could not be saved. History saving is off in this tab. Other tabs or a reload may still use the previous setting.", true);
+  }
+  applyPreferences(next);
+}
+
+addEventListener("storage", event => {
+  if ([SETTINGS_KEY, THEME_KEY, COPY_KEY, null].includes(event.key)) applyPreferences(readPreferences() ?? initialPreferences);
+});
+
+function refreshHistoryGrant() {
+  // Storage events can arrive after hashing or database open has completed.
+  if (historyGrant) {
+    const stored = readPreferences();
+    if (stored?.historyToken !== historyGrant.token) {
+      applyPreferences(stored ?? { ...preferences, persistentHistory: false, historyToken: null });
+      return null;
+    }
+  }
+  return historyGrant;
 }
 
 function renderDocument() {
@@ -168,7 +229,11 @@ function copyText(text, label) {
 async function getDatabase() {
   if (state.database) return state.database;
   state.database = openDB("pillowcase.history.v1", 1, {
-    upgrade(db) { db.createObjectStore("runs", { keyPath: "id" }); },
+    upgrade(db, oldVersion, newVersion, tx) {
+      // The open promise already reports upgrade failure.
+      void tx.done.catch(() => {});
+      db.createObjectStore("runs", { keyPath: "id" });
+    },
     blocked() { announce("Local history is waiting for another tab to close. Conversion still works.", true); },
     blocking() { state.database?.then(db => db.close()); state.database = null; },
     terminated() { state.database = null; },
@@ -177,17 +242,31 @@ async function getDatabase() {
   catch (error) { state.database = null; throw error; }
 }
 
-async function loadSavedHistory() {
+async function historyRequest(db, mode, request) {
+  const tx = db.transaction("runs", mode);
+  activeTransactions.add(tx);
+  try {
+    // A rejected request can also reject tx.done. Observe both from the start.
+    const [result] = await Promise.all([request(tx), tx.done]);
+    return result;
+  } finally { activeTransactions.delete(tx); }
+}
+
+async function loadSavedHistory(grant) {
   try {
     const db = await getDatabase();
-    const saved = await db.getAll("runs");
+    if (grant !== refreshHistoryGrant()) return;
+    const saved = await historyRequest(db, "readonly", async tx => tx.store.getAll());
+    if (grant !== refreshHistoryGrant()) return;
     const combined = new Map(state.history.map(run => [run.id, run]));
     for (const run of saved) {
       if (run?.schemaVersion === 1 && typeof run.originalText === "string" && typeof run.convertedText === "string" && typeof run.createdAt === "string" && typeof run.filename === "string" && ["utf-8", "utf-16le", "utf-16be", "utf-32le", "utf-32be"].includes(run.encoding)) combined.set(run.id, { ...run, saved: true });
     }
     state.history = [...combined.values()].sort((a, b) => b.createdAt.localeCompare(a.createdAt));
     renderHistory();
-  } catch { announce("This browser could not load saved history. Session history and conversion remain available.", true); }
+  } catch {
+    if (grant === historyGrant) announce("This browser could not load saved history. Session history and conversion remain available.", true);
+  }
 }
 
 async function sha256(bytes) {
@@ -197,6 +276,7 @@ async function sha256(bytes) {
 }
 
 async function recordChange(result, source, action) {
+  const grant = refreshHistoryGrant();
   const originalBytes = encodeDocument(result.originalText, source.encoding, source.bom);
   const convertedBytes = encodeDocument(result.convertedText, source.encoding, source.bom);
   const record = {
@@ -217,15 +297,20 @@ async function recordChange(result, source, action) {
   }
   record.recordBytes = estimatedBytes;
   state.history.unshift(record);
-  if (preferences.persistentHistory) {
+  if (grant && grant === refreshHistoryGrant()) {
     try {
       const db = await getDatabase();
-      const tx = db.transaction("runs", "readwrite");
-      await tx.store.add({ ...record, saved: true });
-      await tx.done;
-      record.saved = true;
+      if (grant === refreshHistoryGrant()) {
+        await historyRequest(db, "readwrite", async tx => {
+          await tx.store.add({ ...record, saved: true });
+          // A queued request may outlive opt-out. This is the last opportunity
+          // to abort the active transaction before IndexedDB commits it.
+          refreshHistoryGrant();
+        });
+        record.saved = true;
+      }
     } catch {
-      announce("Converted successfully, but this run’s history could not be saved to the device. It remains in this session; export it before closing.", true);
+      if (grant === historyGrant) announce("Converted successfully, but this run’s history could not be saved to the device. It remains in this session; export it before closing.", true);
     }
   }
   renderHistory();
@@ -296,13 +381,12 @@ async function convert({ fromAgent = false } = {}) {
     catch { announce("Converted successfully, but the history record could not be completed. Export the document before closing.", true); }
   }
   await copyPromise;
-  return resultSummary();
+  return resultSummary(result, false);
 }
 
-function resultSummary() {
-  const r = state.result;
+function resultSummary(r, stale) {
   return r ? {
-    stale: state.stale, changed: r.changed, convertedOccurrences: r.beforeOccurrences.length,
+    stale, changed: r.changed, convertedOccurrences: r.beforeOccurrences.length,
     uniqueLinkCount: r.uniqueConvertedLinks.length, otherUrlCount: r.unsupportedLinks.length,
     alreadyConvertedCount: r.alreadyConvertedLinks.length,
     downloadLinksPreview: r.uniqueConvertedLinks.slice(0, 25),
@@ -373,16 +457,13 @@ byId("restore").addEventListener("click", () => {
 });
 
 byId("settings-open").addEventListener("click", () => byId("settings-dialog").showModal());
-byId("theme").addEventListener("change", event => { preferences.theme = event.target.value; applyTheme(); savePreferences(); });
-byId("auto-copy").addEventListener("change", event => { preferences.autoCopy = event.target.checked; savePreferences(); });
-byId("persistent-history").addEventListener("change", async event => {
-  preferences.persistentHistory = event.target.checked; savePreferences(); renderHistory();
-  if (preferences.persistentHistory) await loadSavedHistory();
-});
+byId("theme").addEventListener("change", event => savePreference("theme", event.target.value));
+byId("auto-copy").addEventListener("change", event => savePreference("autoCopy", event.target.checked));
+byId("persistent-history").addEventListener("change", event => savePreference("persistentHistory", event.target.checked));
 byId("download-history").addEventListener("click", () => downloadBytes(new TextEncoder().encode(JSON.stringify({ schemaVersion: 1, exportedAt: new Date().toISOString(), runs: state.history }, null, 2)), "Pillowcase-History.json", "application/json"));
 
 renderDocument(); renderResult(); renderHistory();
-if (preferences.persistentHistory) void loadSavedHistory();
+applyPreferences(readPreferences() ?? initialPreferences);
 
 // Optional page-scoped agent tools. No inference, backend, or paid API is used.
 // Untrusted documents remain strings; tool invocation cannot execute their text.
@@ -408,7 +489,7 @@ if (modelContext?.registerTool) {
       description: "Read counts, stale state, and bounded text previews for the current visible conversion. Does not modify the editor or access files.",
       inputSchema: { type: "object", properties: {}, additionalProperties: false },
       annotations: { readOnlyHint: true, untrustedContentHint: true },
-      execute(input) { if (input && Object.keys(input).length) throw new Error("No input fields are accepted."); return resultSummary(); },
+      execute(input) { if (input && Object.keys(input).length) throw new Error("No input fields are accepted."); return resultSummary(state.result, state.stale); },
     },
   ];
   for (const tool of tools) {

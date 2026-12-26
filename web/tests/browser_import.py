@@ -6,22 +6,25 @@ from pathlib import Path
 from playwright.sync_api import sync_playwright
 
 DIST = Path(__file__).resolve().parents[1] / "dist"
+LINK = "https://pillows.su/f/" + "0123456789abcdef" * 2
 
 
-class ImportChecks(unittest.TestCase):
+class BrowserChecks(unittest.TestCase):
     def setUp(self):
         playwright = sync_playwright().start()
         self.addCleanup(playwright.stop)
         browser = playwright.chromium.launch(executable_path=os.getenv("CHROMIUM_PATH"))
         self.addCleanup(browser.close)
-        self.page = browser.new_page(accept_downloads=True)
+        context = browser.new_context(accept_downloads=True)
+        self.page = context.new_page()
         self.errors = []
-        self.page.on("pageerror", lambda error: self.errors.append(str(error)))
-        self.page.route("**/*", self.serve)
-        self.page.add_init_script("""
+        context.on("weberror", lambda event: self.errors.append(str(event.error)))
+        context.route("**/*", self.serve)
+        context.add_init_script("""
           Object.defineProperty(document, 'modelContext', {value: {
             registerTool(tool) {
               if (tool.name === 'convert_pillowcase_document') window.agentConvert = tool.execute;
+              if (tool.name === 'read_pillowcase_conversion_result') window.agentRead = tool.execute;
             }
           }});
           Object.defineProperty(navigator, 'clipboard', {value: {
@@ -35,6 +38,26 @@ class ImportChecks(unittest.TestCase):
               ok ? resolve(new TextEncoder().encode(this.name).buffer) : reject(new Error('late error'))));
           };
           window.finish = (name, ok) => reads.get(name)(ok);
+          window.delayNextHash = () => {
+            const digest = SubtleCrypto.prototype.digest;
+            SubtleCrypto.prototype.digest = function (...args) {
+              SubtleCrypto.prototype.digest = digest;
+              return new Promise(resolve => {
+                window.releaseHash = () => resolve(digest.apply(this, args));
+              });
+            };
+          };
+          window.savedTexts = () => new Promise((resolve, reject) => {
+            const req = indexedDB.open('pillowcase.history.v1', 1);
+            req.onupgradeneeded = () => req.result.createObjectStore('runs', {keyPath: 'id'});
+            req.onerror = () => reject(req.error);
+            req.onsuccess = () => {
+              const all = req.result.transaction('runs').objectStore('runs').getAll();
+              all.onsuccess = () => resolve(all.result.map(run => run.originalText));
+              all.onerror = () => reject(all.error);
+              req.result.close();
+            };
+          });
         """)
         self.page.goto("https://workbench.test/index.html")
 
@@ -50,6 +73,124 @@ class ImportChecks(unittest.TestCase):
 
     def pick(self, name, data=b"text"):
         self.page.set_input_files("#file-picker", {"name": name, "mimeType": "text/plain", "buffer": data})
+
+    def wait_for_runs(self, count):
+        self.page.wait_for_function("n => Number(document.querySelector('#history-count').textContent) === n",
+                                    arg=count, timeout=5000)
+
+    def start_delayed_conversion(self):
+        self.page.evaluate("delayNextHash()")
+        self.page.fill("#document", LINK)
+        self.page.click("#convert")
+        self.page.wait_for_function("() => !!window.releaseHash")
+
+    def test_agent_receives_its_own_preview_after_later_manual_conversion(self):
+        self.page.evaluate("text => { delayNextHash(); window.reply = agentConvert({text}); }", LINK)
+        self.page.wait_for_function("() => !!window.releaseHash")
+        self.page.fill("#document", "Later note " + LINK + " " + LINK)
+        self.page.click("#convert")
+        self.wait_for_runs(1)
+        self.page.fill("#document", "Unconverted edit")
+        self.page.evaluate("releaseHash()")
+        reply = self.page.evaluate("reply")
+        self.assertEqual(reply["documentPreview"], LINK.replace("pillows.su/f/", "api.pillows.su/api/download/"))
+        self.assertEqual(reply["convertedOccurrences"], 1)
+        self.assertFalse(reply["stale"])
+        visible = self.page.evaluate("agentRead({})")
+        self.assertTrue(visible["documentPreview"].startswith("Later note"))
+        self.assertTrue(visible["stale"])
+        self.assertEqual(self.page.input_value("#document"), "Unconverted edit")
+
+    def test_opt_in_applies_only_to_new_runs_and_survives_reload(self):
+        self.start_delayed_conversion()
+        self.page.evaluate("document.querySelector('#persistent-history').click()")
+        self.page.evaluate("releaseHash()")
+        self.wait_for_runs(1)
+        self.assertEqual(self.page.evaluate("savedTexts()"), [])
+        self.page.fill("#document", "New " + LINK)
+        self.page.click("#convert")
+        self.wait_for_runs(2)
+        self.assertEqual(self.page.evaluate("savedTexts()"), ["New " + LINK])
+        self.page.reload()
+        self.wait_for_runs(1)
+        self.assertEqual(self.page.input_value("#document"), "")
+
+    def test_off_on_in_another_tab_invalidates_pending_writes_even_without_events(self):
+        self.page.evaluate("document.querySelector('#persistent-history').click()")
+        other = self.page.context.new_page()
+        other.goto(self.page.url)
+        self.page.evaluate("addEventListener('storage', e => e.stopImmediatePropagation(), true)")
+        self.start_delayed_conversion()
+        other.evaluate("""() => {
+            const box = document.querySelector('#persistent-history');
+            box.click(); box.click();
+        }""")
+        self.page.evaluate("releaseHash()")
+        self.wait_for_runs(1)
+        self.assertEqual(self.page.evaluate("savedTexts()"), [])
+        other.evaluate("document.querySelector('#persistent-history').click()")
+        self.page.click("#settings-open")
+        self.page.select_option("#theme", "dark")
+        self.page.click("#auto-copy")
+        other.reload()
+        self.assertFalse(other.is_checked("#persistent-history"))
+        self.assertTrue(other.is_checked("#auto-copy"))
+        self.assertEqual(other.input_value("#theme"), "dark")
+        self.assertIn("session only", self.page.text_content("#history-list"))
+
+    def test_missing_malformed_and_unreadable_preferences_cancel_pending_writes(self):
+        for change in ("localStorage.clear()", "localStorage.setItem('pillowcase.preferences.v1', '{')",
+                       "Storage.prototype.getItem = () => { throw new Error('blocked'); }"):
+            with self.subTest(change=change):
+                self.page.reload()
+                self.page.evaluate("document.querySelector('#persistent-history').click()")
+                self.assertTrue(self.page.is_checked("#persistent-history"))
+                self.start_delayed_conversion()
+                self.page.evaluate("() => { " + change + "; releaseHash(); }")
+                self.wait_for_runs(1)
+                self.assertEqual(self.page.evaluate("savedTexts()"), [])
+                self.assertIn("session only", self.page.text_content("#history-list"))
+
+    def test_denied_opt_out_is_sticky_in_this_tab(self):
+        self.page.evaluate("""() => {
+            const box = document.querySelector('#persistent-history');
+            box.click();
+            const set = Storage.prototype.setItem;
+            Storage.prototype.setItem = () => { throw new Error('blocked'); };
+            box.click();
+            Storage.prototype.setItem = set;
+        }""")
+        self.assertIn("off in this tab", self.page.inner_text("#feedback"))
+        self.page.fill("#document", LINK)
+        self.page.click("#convert")
+        self.wait_for_runs(1)
+        self.assertEqual(self.page.evaluate("savedTexts()"), [])
+        self.page.evaluate("document.querySelector('#auto-copy').click()")
+        self.page.reload()
+        self.assertFalse(self.page.is_checked("#persistent-history"))
+
+    def test_aborted_reads_and_writes_leave_session_history_usable(self):
+        self.page.evaluate("""() => {
+            const transaction = IDBDatabase.prototype.transaction;
+            const modes = new Set(['readonly', 'readwrite']);
+            IDBDatabase.prototype.transaction = function (store, mode) {
+              const tx = transaction.call(this, store, mode);
+              if (modes.delete(mode)) queueMicrotask(() => tx.abort());
+              return tx;
+            };
+            document.querySelector('#persistent-history').click();
+        }""")
+        self.page.wait_for_function("document.querySelector('#feedback').dataset.kind === 'warning'")
+        self.page.fill("#document", LINK)
+        self.page.click("#convert")
+        self.wait_for_runs(1)
+        self.assertIn("could not be saved", self.page.inner_text("#feedback"))
+        self.assertIn("session only", self.page.text_content("#history-list"))
+        self.assertEqual(self.page.evaluate("savedTexts()"), [])
+        self.page.fill("#document", "Retry " + LINK)
+        self.page.click("#convert")
+        self.wait_for_runs(2)
+        self.assertEqual(self.page.evaluate("savedTexts()"), ["Retry " + LINK])
 
     def test_only_latest_read_can_finish(self):
         self.pick("slow1")
