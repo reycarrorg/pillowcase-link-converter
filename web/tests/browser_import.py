@@ -65,6 +65,20 @@ class ImportChecks(unittest.TestCase):
         self.assertIn("slow3 opened", self.page.inner_text("#feedback"))
         self.assertTrue(self.page.is_enabled("#convert"))
 
+    def test_oversized_selection_cancels_older_read(self):
+        self.pick("slow")
+        self.page.evaluate("""() => {
+          const files = new DataTransfer();
+          files.items.add(new File([new Uint8Array(10 * 1024 * 1024 + 1)], 'oversized.txt'));
+          const picker = document.querySelector('#file-picker');
+          picker.files = files.files;
+          picker.dispatchEvent(new Event('change'));
+          finish('slow', true);
+        }""")
+        self.assertIn("10 MB", self.page.inner_text("#feedback"))
+        self.assertEqual(self.page.input_value("#document"), "")
+        self.assertTrue(self.page.is_enabled("#convert"))
+
     def test_edits_and_cancelled_replacements_survive(self):
         self.pick("slow")
         replace = "async () => {try { await agentConvert({text:'replace'}); } catch(e) {return e.message;} }"

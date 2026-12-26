@@ -327,7 +327,11 @@ byId("file-picker").addEventListener("change", async () => {
   const picker = byId("file-picker"), file = picker.files[0];
   picker.value = "";
   if (!file || !mayReplaceDocument()) return;
-  if (file.size > MAX_BYTES) { announce("Choose a text file smaller than 10 MB. The current document was not changed.", true); return; }
+  if (file.size > MAX_BYTES) {
+    setPendingImport(null);
+    announce("Choose a text file no larger than 10 MB. The current document was not changed.", true);
+    return;
+  }
   // A previous read can still finish after another file was chosen or the editor changed.
   const ticket = Symbol();
   setPendingImport(ticket);
