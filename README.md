@@ -6,6 +6,12 @@
 
 A friendly, local Windows app for turning Pillowcase share-page URLs into API download links that can be pasted into JDownloader. The text file is now the app: paste, type, edit, open, save, convert, and restore from one interface.
 
+## Development status
+
+The documented Windows workflow remains the baseline. [PR #1 — browser-local converter and Sites edition](https://github.com/reycarrorg/pillowcase-link-converter/pull/1) proposes a separate browser-local workbench; it is not part of the default-branch desktop app until reviewed and merged. The December 25, 2026 documentation review did not establish a fresh desktop or browser build.
+
+Verify URL transformations with fictional IDs before relying on a changed upstream URL format. [Issues](https://github.com/reycarrorg/pillowcase-link-converter/issues) · [Pull requests](https://github.com/reycarrorg/pillowcase-link-converter/pulls)
+
 ## See it in action
 
 Start with a mixed document in the light theme. Notes, Markdown, blank lines, ordering, and unrelated URLs can stay in the same editor:
