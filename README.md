@@ -30,11 +30,11 @@ It is especially useful for large lists copied from notes, messages, or Markdown
 2. Double-click `Build App.cmd` once. This uses Windows' built-in .NET Framework tools—no developer kit or administrator access is required.
 3. Open `dist\PillowcaseLinkConverter.exe` (or run `Create Shortcut.cmd`).
 4. Paste text into the large editor, or choose **Open** to work with an existing `.txt` file.
-5. Choose **Convert links** or press **Ctrl+Enter**.
+5. Choose **Convert links** or press **Ctrl+Enter**. If the result card doesn’t confirm that the links were copied, choose **Copy links** before pasting.
 6. In JDownloader, open **LinkGrabber** and press **Ctrl+V**.
 7. Review the detected filenames, sizes, hosts, and availability before starting downloads.
 
-On first launch, the app explains this flow. **Help → How to use** opens it again at any time.
+To replay the first-launch tour, choose **Help → Welcome tour**. For conversion instructions, choose **Help → How to use** or press **F1**.
 
 ## What the interface protects
 
