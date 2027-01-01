@@ -1,8 +1,10 @@
-<p align="center">
-  <img src="assets/PillowcaseLinkConverter.png" width="128" alt="Pillowcase Link Converter icon">
-</p>
-
-# Pillowcase Link Converter
+<div align="center">
+  <img src="assets/PillowcaseLinkConverter.png" width="112" alt="Pillowcase Link Converter icon">
+  <h1>Pillowcase Link Converter</h1>
+  <p><strong>Convert links inside a document while preserving notes, order and repeated entries.</strong></p>
+  <p>Windows 10 and 11 · .NET Framework 4.8 · Local text processing</p>
+  <p><a href="#see-it-in-action">Screenshots</a> · <a href="#quick-start">Quick start</a> · <a href="#try-a-sample">Try a sample</a> · <a href="#history-layout">History</a> · <a href="#build-and-test">Build and test</a> · <a href="#privacy-and-safety">Privacy</a></p>
+</div>
 
 A friendly, local Windows app for turning Pillowcase share-page URLs into API download links that can be pasted into JDownloader. The text file is now the app: paste, type, edit, open, save, convert, and restore from one interface.
 
@@ -36,6 +38,18 @@ It is especially useful for large lists copied from notes, messages, or Markdown
 
 To replay the first-launch tour, choose **Help → Welcome tour**. For conversion instructions, choose **Help → How to use** or press **F1**.
 
+## Try a sample
+
+Open a copy of [sample input](examples/sample-input.txt). Press <kbd>Ctrl</kbd> + <kbd>Enter</kbd> and compare the editor with the [expected output](examples/sample-converted-output.txt). Use the [unconverted log](examples/sample-unconverted-log.txt) to understand what stayed untouched. This check needs no downloader.
+
+| If you need… | Use… |
+| --- | --- |
+| The edited document, including duplicates | The editor or saved document |
+| One entry per converted link | **Copy links** |
+| The text before conversion | **Restore before** or the run’s History folder |
+
+See the [illustrated workflow](docs/workflow.png) and [usage guide](docs/HOW_TO_USE.md). Developers can compare [conversion logic](src/PillowcaseLinkConverter.App/Core.cs) with [core tests](tests/CoreTests.cs).
+
 ## What the interface protects
 
 - A complete before/after History record is created for every conversion that changes text.
@@ -65,7 +79,7 @@ Each completed run gets a unique timestamped folder containing `Original Documen
 ## Build and test
 
 ```powershell
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File ".\Build.ps1" -Test
+& ".\Build.ps1" -Test
 ```
 
 The automated suite covers contextual and Markdown replacement, duplicates, unsupported URLs, idempotence, empty input, encoding/BOM/newline round trips, append-only history, atomic replacement, and a 10,000-link batch. The original PowerShell converter remains available through `Run Converter.ps1` for legacy users.
